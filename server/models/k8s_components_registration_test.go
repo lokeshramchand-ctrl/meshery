@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -619,10 +620,10 @@ func TestRegisterComponentsBoundsConcurrencyAcrossCalls(t *testing.T) {
 }
 
 // TestRegisterComponentsDoesNotBlockCaller verifies that RegisterComponents returns
-// promptly even when the shared semaphore is already saturated by a prior call.
+// promptly even when every registration worker is already busy.
 // RegisterComponents is invoked synchronously from the HTTP handler right before it
-// writes a 202 Accepted response; if acquiring the semaphore happened on the
-// caller's goroutine, a full semaphore would stall that response.
+// writes a 202 Accepted response; if it waited for a free worker, that
+// response would stall.
 func TestRegisterComponentsDoesNotBlockCaller(t *testing.T) {
 	const numContexts = maxConcurrentK8sRegistrations + 5
 
@@ -636,7 +637,7 @@ func TestRegisterComponentsDoesNotBlockCaller(t *testing.T) {
 	wg.Add(numContexts)
 
 	// Slow enough that, if RegisterComponents blocked the caller while the
-	// semaphore is full, the call below would still be blocked when we check.
+	// workers are busy, the call below would still be blocked when we check.
 	regFunc := K8sRegistrationFunction(func(_ *Provider, _ context.Context, _ []byte, _, _, _ string, _ core.Uuid, _ *meshmodel.RegistryManager, _ *Broadcast, _ logger.Handler, _ string) error {
 		defer wg.Done()
 		time.Sleep(200 * time.Millisecond)
@@ -655,7 +656,7 @@ func TestRegisterComponentsDoesNotBlockCaller(t *testing.T) {
 	select {
 	case <-callReturned:
 	case <-time.After(100 * time.Millisecond):
-		t.Fatal("RegisterComponents did not return promptly; it appears to block the caller once the semaphore is saturated")
+		t.Fatal("RegisterComponents did not return promptly; it appears to block the caller once every worker is busy")
 	}
 
 	waitOrFail(t, &wg, 10*time.Second)
@@ -663,14 +664,14 @@ func TestRegisterComponentsDoesNotBlockCaller(t *testing.T) {
 
 // TestRegisterComponentsDoesNotSpawnGoroutinePerContext verifies that
 // RegisterComponents does not create a goroutine for every admitted context up
-// front. Before this fix, the shared semaphore (cg.regSem) was acquired inside
-// each per-context goroutine, so a call with many contexts still spawned one
-// goroutine per context immediately -- all but maxConcurrentK8sRegistrations of
-// them just parked blocked on the semaphore acquire. A kubeconfig with a large
-// number of contexts (which need not point at real, reachable clusters) could
-// still drive an unbounded goroutine/memory/scheduler spike before any
-// registration work started. See PR #21611 review feedback.
+// front, whether the contexts arrive in one call (the HTTP handler) or in one call
+// each (the connection state machine). See PR #21611 review feedback.
 func TestRegisterComponentsDoesNotSpawnGoroutinePerContext(t *testing.T) {
+	t.Run("one call", func(t *testing.T) { testGoroutinesBounded(t, 500) })
+	t.Run("one call per context", func(t *testing.T) { testGoroutinesBounded(t, 1) })
+}
+
+func testGoroutinesBounded(t *testing.T, contextsPerCall int) {
 	const numContexts = 500
 
 	instanceID := core.Uuid(uuid.Must(uuid.NewV4()))
@@ -696,10 +697,11 @@ func TestRegisterComponentsDoesNotSpawnGoroutinePerContext(t *testing.T) {
 
 	before := runtime.NumGoroutine()
 
-	helper.RegisterComponents(ctxs, []K8sRegistrationFunction{regFunc}, nil, broadcaster, provider, uuid.Must(uuid.NewV4()).String(), false)
+	for batch := range slices.Chunk(ctxs, contextsPerCall) {
+		helper.RegisterComponents(batch, []K8sRegistrationFunction{regFunc}, nil, broadcaster, provider, uuid.Must(uuid.NewV4()).String(), false)
+	}
 
-	// Give any (incorrectly) eagerly-spawned goroutines time to start and park
-	// on the semaphore acquire.
+	// Give any (incorrectly) eagerly-spawned goroutines time to start and park.
 	time.Sleep(200 * time.Millisecond)
 
 	after := runtime.NumGoroutine()
@@ -708,8 +710,8 @@ func TestRegisterComponentsDoesNotSpawnGoroutinePerContext(t *testing.T) {
 	close(release)
 	waitOrFail(t, &wg, 10*time.Second)
 
-	// Allow generous headroom above the concurrency cap for the dispatcher
-	// goroutine itself and any incidental runtime goroutines, but reject
+	// Allow generous headroom above the concurrency cap for incidental runtime
+	// goroutines, but reject
 	// anything on the order of numContexts, which is what an eager per-context
 	// spawn would produce.
 	const maxAllowedGoroutines = maxConcurrentK8sRegistrations + 10
@@ -735,19 +737,24 @@ func waitOrFail(t *testing.T, wg *sync.WaitGroup, timeout time.Duration) {
 }
 
 // TestRegisterComponentsSkipsContextRemovedWhileQueued verifies that a context removed
-// while it waits for a registration slot is never registered.
+// while it waits for a worker is never registered.
 func TestRegisterComponentsSkipsContextRemovedWhileQueued(t *testing.T) {
 	instanceID := core.Uuid(uuid.Must(uuid.NewV4()))
+	blockers := newTestContexts(&instanceID, maxConcurrentK8sRegistrations)
 	ctxs := newTestContexts(&instanceID, 2)
 	removed, kept := ctxs[0], ctxs[1]
 
 	helper := NewComponentsRegistrationHelper(newTestLogger(t))
-	helper.UpdateContexts(ctxs)
+	helper.UpdateContexts(blockers).UpdateContexts(ctxs)
 
-	// Occupy every slot so both contexts stay queued.
-	for i := 0; i < maxConcurrentK8sRegistrations; i++ {
-		helper.regSem <- struct{}{}
-	}
+	// Occupy every worker so both contexts stay queued.
+	release := make(chan struct{})
+	defer close(release)
+	blockFunc := K8sRegistrationFunction(func(_ *Provider, _ context.Context, _ []byte, _, _, _ string, _ core.Uuid, _ *meshmodel.RegistryManager, _ *Broadcast, _ logger.Handler, _ string) error {
+		<-release
+		return nil
+	})
+	helper.RegisterComponents(blockers, []K8sRegistrationFunction{blockFunc}, nil, NewBroadcaster("test"), &mockCompRegProvider{}, uuid.Must(uuid.NewV4()).String(), false)
 
 	registered := make(chan string, len(ctxs))
 	regFunc := K8sRegistrationFunction(func(_ *Provider, _ context.Context, _ []byte, ctxID, _, _ string, _ core.Uuid, _ *meshmodel.RegistryManager, _ *Broadcast, _ logger.Handler, _ string) error {
@@ -757,13 +764,45 @@ func TestRegisterComponentsSkipsContextRemovedWhileQueued(t *testing.T) {
 	helper.RegisterComponents(ctxs, []K8sRegistrationFunction{regFunc}, nil, NewBroadcaster("test"), &mockCompRegProvider{}, uuid.Must(uuid.NewV4()).String(), false)
 	helper.RemoveContext(removed.ID)
 
-	// Free a single slot: the jobs run one after the other, the removed context first.
-	<-helper.regSem
+	// Free a single worker: it runs the queued jobs in order, the removed context first.
+	release <- struct{}{}
 
 	select {
 	case got := <-registered:
 		require.Equal(t, kept.ID, got, "removed context must not be registered")
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the remaining context to register")
+	}
+}
+
+// TestRegisterComponentsSurvivesPanics verifies that a panicking registration is
+// reported as a retryable failure and does not use up a worker.
+func TestRegisterComponentsSurvivesPanics(t *testing.T) {
+	instanceID := core.Uuid(uuid.Must(uuid.NewV4()))
+	panicking := newTestContexts(&instanceID, maxConcurrentK8sRegistrations+1)
+	healthy := newTestContexts(&instanceID, 1)
+
+	helper := NewComponentsRegistrationHelper(newTestLogger(t))
+	helper.UpdateContexts(panicking).UpdateContexts(healthy)
+
+	register := func(ctxs []*K8sContext, regFunc K8sRegistrationFunction) {
+		helper.RegisterComponents(ctxs, []K8sRegistrationFunction{regFunc}, nil, NewBroadcaster("test"), &mockCompRegProvider{}, uuid.Must(uuid.NewV4()).String(), false)
+	}
+	register(panicking, func(*Provider, context.Context, []byte, string, string, string, core.Uuid, *meshmodel.RegistryManager, *Broadcast, logger.Handler, string) error {
+		panic("boom")
+	})
+	register(healthy, func(*Provider, context.Context, []byte, string, string, string, core.Uuid, *meshmodel.RegistryManager, *Broadcast, logger.Handler, string) error {
+		return nil
+	})
+
+	hasStatus := func(ctx *K8sContext, want RegistrationStatus) func() bool {
+		return func() bool {
+			got, _ := helper.GetContextRegistrationStatus(ctx.ID)
+			return got == want
+		}
+	}
+	require.Eventually(t, hasStatus(healthy[0], RegistrationComplete), 5*time.Second, 10*time.Millisecond)
+	for _, ctx := range panicking {
+		require.Eventually(t, hasStatus(ctx, NotRegistered), 5*time.Second, 10*time.Millisecond)
 	}
 }

@@ -6,11 +6,22 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gofrs/uuid"
+	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshkit/database"
+	"github.com/meshery/meshkit/logger"
+	"github.com/meshery/meshkit/models/events"
+	"github.com/meshery/meshkit/models/meshmodel/registry"
 	"github.com/meshery/meshkit/utils/kubernetes"
+	"github.com/meshery/schemas/models/core"
+	"github.com/meshery/schemas/models/v1beta1/connection"
+	"github.com/spf13/viper"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8sclientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -797,5 +808,116 @@ func TestGetK8sMeshModelComponents_NoDiscoveredKindInOpenAPI(t *testing.T) {
 	}
 	if len(components) != 0 {
 		t.Errorf("expected no components, got %d", len(components))
+	}
+}
+
+// hang never answers. It gives up when the client does, or after 10 seconds so
+// that a client without a deadline fails the test instead of blocking it.
+func hang(_ http.ResponseWriter, r *http.Request) {
+	select {
+	case <-r.Context().Done():
+	case <-time.After(10 * time.Second):
+	}
+}
+
+type fakeProvider struct{ models.Provider }
+
+func (fakeProvider) PersistSystemEvent(event events.Event) (models.PersistedEvent, error) {
+	return models.PersistedEvent{Event: &event}, nil
+}
+
+// registerWithDeadline runs RegisterK8sMeshModelComponents against srv and fails
+// the test unless it returns shortly after the deadline.
+func registerWithDeadline(t *testing.T, srv *httptest.Server, reg *registry.RegistryManager, timeout time.Duration) error {
+	t.Helper()
+	log, err := logger.New("test", logger.Options{})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	ctxt, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var provider models.Provider = fakeProvider{}
+	start := time.Now()
+	err = RegisterK8sMeshModelComponents(&provider, ctxt, kubeconfigFor(srv.URL), "ctx", "", "", core.Uuid(uuid.Must(uuid.NewV4())), reg, models.NewBroadcaster("test"), log, "fake")
+	if elapsed := time.Since(start); elapsed > timeout+2*time.Second {
+		t.Errorf("expected to return shortly after the %s deadline, took %s", timeout, elapsed)
+	}
+	return err
+}
+
+var kubeSystem = respond(http.StatusOK, `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"kube-system","uid":"5f2f4c0e-8a53-4b0c-9a39-0c1d8e7f6a5b"}}`)
+
+func TestRegisterK8sMeshModelComponents_HangingServer(t *testing.T) {
+	for _, path := range []string{"/version", "/api", "/api/v1"} {
+		t.Run(path, func(t *testing.T) {
+			overrides := map[string]http.HandlerFunc{"/api/v1/namespaces/kube-system": kubeSystem}
+			overrides[path] = hang
+			srv := fakeKubeAPIServer(t, map[string]http.HandlerFunc{
+				"api/v1": respond(http.StatusOK, podOpenAPIDoc),
+			}, overrides)
+
+			if err := registerWithDeadline(t, srv, nil, 500*time.Millisecond); err == nil {
+				t.Fatal("expected an error from an API server that hangs, got nil")
+			}
+		})
+	}
+}
+
+// An API group that hangs must not cost the healthy groups their components or
+// the registrant its metadata.
+func TestRegisterK8sMeshModelComponents_HangingAPIGroup(t *testing.T) {
+	viper.Set("REGISTRY_LOG_FILE", filepath.Join(t.TempDir(), "registry.log"))
+	t.Cleanup(func() { viper.Set("REGISTRY_LOG_FILE", nil) })
+
+	tests := map[string]struct{ groups, overrides map[string]http.HandlerFunc }{
+		"OpenAPI document": {
+			groups: map[string]http.HandlerFunc{
+				"api/v1":                      respond(http.StatusOK, podOpenAPIDoc),
+				"apis/metrics.k8s.io/v1beta1": hang,
+			},
+			overrides: map[string]http.HandlerFunc{},
+		},
+		"discovery": {
+			groups: map[string]http.HandlerFunc{"api/v1": respond(http.StatusOK, podOpenAPIDoc)},
+			overrides: map[string]http.HandlerFunc{
+				"/apis":                        respond(http.StatusOK, metricsGroupList),
+				"/apis/metrics.k8s.io/v1beta1": hang,
+			},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.overrides["/api/v1/namespaces/kube-system"] = kubeSystem
+			srv := fakeKubeAPIServer(t, tt.groups, tt.overrides)
+			db, err := database.New(database.Options{Engine: database.SQLITE, Filename: ":memory:"})
+			if err != nil {
+				t.Fatalf("failed to open database: %v", err)
+			}
+			reg, err := registry.NewRegistryManager(&db)
+			if err != nil {
+				t.Fatalf("failed to create registry: %v", err)
+			}
+
+			err = registerWithDeadline(t, srv, reg, 2*time.Second)
+
+			var partial *models.ErrPartialRegistration
+			if !errors.As(err, &partial) {
+				t.Fatalf("expected a partial registration, got: %v", err)
+			}
+			var registered int64
+			if err := db.Model(&registry.Registry{}).Count(&registered).Error; err != nil {
+				t.Fatalf("failed to count registered entities: %v", err)
+			}
+			if registered != 1 {
+				t.Errorf("expected the Pod component to be registered, got %d entities", registered)
+			}
+			var registrant connection.Connection
+			if err := db.First(&registrant).Error; err != nil {
+				t.Fatalf("failed to read the registrant: %v", err)
+			}
+			if registrant.Metadata["server"] != srv.URL {
+				t.Errorf("expected the registrant metadata to name server %s, got: %v", srv.URL, registrant.Metadata)
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -84,9 +85,11 @@ type ComponentsRegistrationHelper struct {
 	regTokenSeq     uint64
 	log             logger.Handler
 	mx              sync.RWMutex
-	// regSem bounds how many contexts are registered concurrently. It belongs to the
-	// helper, not to a call, because one helper serves all concurrent requests.
-	regSem chan struct{}
+	// pending holds the registrations waiting for a worker and workers counts the
+	// running ones, both guarded by mx. They belong to the helper, not to a call,
+	// because one helper serves all concurrent requests.
+	pending []func()
+	workers int
 }
 
 // NewComponentsRegistrationHelper initializes and returns a new ComponentsRegistrationHelper.
@@ -96,7 +99,6 @@ func NewComponentsRegistrationHelper(logger logger.Handler) *ComponentsRegistrat
 		ctxRegTokenMap:  make(map[string]uint64),
 		log:             logger,
 		mx:              sync.RWMutex{},
-		regSem:          make(chan struct{}, maxConcurrentK8sRegistrations),
 	}
 }
 
@@ -138,7 +140,7 @@ type K8sRegistrationFunction func(provider *Provider, ctxt context.Context, conf
 const maxConcurrentK8sRegistrations = 10
 
 // k8sRegistrationTimeout bounds how long a single context's registration may run, so
-// that an unreachable API server cannot hold a regSem slot indefinitely.
+// that an unreachable API server cannot hold a worker indefinitely.
 const k8sRegistrationTimeout = 30 * time.Second
 
 // RegisterComponents starts registration of components for the contexts
@@ -198,7 +200,7 @@ func (cg *ComponentsRegistrationHelper) RegisterComponents(ctxs []*K8sContext, r
 
 		jobs = append(jobs, func() {
 			// The context may have been removed, or removed and re-registered,
-			// while this job waited for a slot.
+			// while this job waited for a worker.
 			cg.mx.RLock()
 			queuedToken, queued := cg.ctxRegTokenMap[ctxID]
 			cg.mx.RUnlock()
@@ -210,6 +212,10 @@ func (cg *ComponentsRegistrationHelper) RegisterComponents(ctxs []*K8sContext, r
 			var isPartial bool
 			var partialErr error
 			defer func() {
+				if r := recover(); r != nil {
+					regErr = fmt.Errorf("component registration panicked: %v", r)
+					cg.log.Errorf("registration of context %s (ID: %s) panicked: %v\n%s", ctxName, ctxID, r, debug.Stack())
+				}
 				cg.mx.Lock()
 				// Only update status and emit events if context was not removed
 				// and this registration generation is still current.
@@ -274,22 +280,30 @@ func (cg *ComponentsRegistrationHelper) RegisterComponents(ctxs []*K8sContext, r
 			}
 		})
 	}
-	if len(jobs) == 0 {
-		return
-	}
 
-	// Acquire the slot before spawning each worker, so the number of goroutines is
-	// bounded and not only the work they do. This runs off the caller's goroutine so
-	// the HTTP handler can respond without waiting for a slot.
-	go func() {
-		for _, job := range jobs {
-			cg.regSem <- struct{}{}
-			go func() {
-				defer func() { <-cg.regSem }()
-				job()
-			}()
+	cg.mx.Lock()
+	defer cg.mx.Unlock()
+	cg.pending = append(cg.pending, jobs...)
+	for range min(len(jobs), maxConcurrentK8sRegistrations-cg.workers) {
+		cg.workers++
+		go cg.runPending()
+	}
+}
+
+func (cg *ComponentsRegistrationHelper) runPending() {
+	for {
+		cg.mx.Lock()
+		if len(cg.pending) == 0 {
+			cg.workers--
+			cg.mx.Unlock()
+			return
 		}
-	}()
+		job := cg.pending[0]
+		cg.pending[0] = nil
+		cg.pending = cg.pending[1:]
+		cg.mx.Unlock()
+		job()
+	}
 }
 
 // loadK8sMeshModelMetadata reads and unmarshals the Kubernetes mesh model template from the specified path,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/meshery/schemas/models/core"
 
@@ -36,6 +37,8 @@ import (
 	"github.com/meshery/meshkit/utils/manifests"
 
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/rest"
 )
 
 type crd struct {
@@ -55,13 +58,15 @@ func RegisterK8sMeshModelComponents(provider *models.Provider, ctxt context.Cont
 	connectionUUID := uuid.FromStringOrNil(connectionID)
 	userUUID := uuid.FromStringOrNil(userID)
 
-	man, err := GetK8sMeshModelComponents(ctxt, config)
-	genErr := err
 	eventMetadata := make(map[string]interface{}, 0)
 	// config belongs to a context Meshery already registered: uploads lost
 	// their exec and auth-provider contexts at discovery, and
-	// GetK8sMeshModelComponents above has already built a client from it.
-	ctx := models.K8sContextsFromKubeconfigWithOptions(*provider, userID, ec, config, &mesheryInstanceID, eventMetadata, log, models.KubeconfigDiscoveryOptions{Source: models.KubeconfigFromServer})
+	// GetK8sMeshModelComponents below builds a client from it anyway.
+	lookupCtx, cancel := context.WithTimeout(ctxt, models.DefaultK8sDiscoveryTimeout)
+	defer cancel()
+	ctx := models.K8sContextsFromKubeconfigWithContext(lookupCtx, *provider, userID, ec, config, &mesheryInstanceID, eventMetadata, log, models.KubeconfigDiscoveryOptions{Source: models.KubeconfigFromServer})
+	man, err := GetK8sMeshModelComponents(ctxt, config)
+	genErr := err
 	if genErr != nil {
 		if len(man) == 0 {
 			return ErrCreatingKubernetesComponents(genErr, ctxID)
@@ -159,6 +164,23 @@ type apiResult struct {
 	content []byte
 }
 
+func requestTimeout(ctxt context.Context) time.Duration {
+	deadline, ok := ctxt.Deadline()
+	if !ok {
+		return 0
+	}
+	return max(time.Until(deadline)/2, 1)
+}
+
+type deadlineRESTClient struct {
+	rest.Interface
+	ctxt context.Context
+}
+
+func (c deadlineRESTClient) Get() *rest.Request {
+	return c.Interface.Get().Timeout(requestTimeout(c.ctxt))
+}
+
 // mergeAllAPIResults fetches the OpenAPI v3 document of every API group listed
 // in the /openapi/v3 index. A group that cannot be fetched does not discard the
 // others: the documents that were fetched are returned together with an error
@@ -178,7 +200,7 @@ func mergeAllAPIResults(ctxt context.Context, content []byte, cli *kubernetes.Cl
 		if apiPath == "" {
 			apiPath = k
 		}
-		req := cli.KubeClient.RESTClient().Get().RequestURI(path.URL)
+		req := cli.KubeClient.RESTClient().Get().RequestURI(path.URL).Timeout(requestTimeout(ctxt))
 		res := req.Do(ctxt)
 		content, err := res.Raw()
 		if err != nil {
@@ -225,7 +247,8 @@ func GetK8sMeshModelComponents(ctxt context.Context, kubeconfig []byte) ([]compo
 		return nil, patterncore.ErrGetK8sComponents(err)
 	}
 	req := cli.KubeClient.RESTClient().Get().RequestURI("/openapi/v3")
-	k8sversion, err := cli.KubeClient.ServerVersion()
+	disco := discovery.NewDiscoveryClient(deadlineRESTClient{Interface: cli.KubeClient.Discovery().RESTClient(), ctxt: ctxt})
+	k8sversion, err := disco.ServerVersion()
 	if err != nil {
 		return nil, patterncore.ErrGetK8sComponents(err)
 	}
@@ -255,7 +278,7 @@ func GetK8sMeshModelComponents(ctxt context.Context, kubeconfig []byte) ([]compo
 		}
 		return nil, patterncore.ErrGetK8sComponents(fetchErr)
 	}
-	apiResources, discoveryErr := getAPIRes(cli)
+	apiResources, discoveryErr := getAPIRes(ctxt, disco)
 	if len(apiResources) == 0 {
 		if discoveryErr == nil {
 			discoveryErr = errors.New("the Kubernetes API discovery returned no resources")
@@ -432,9 +455,15 @@ func getCRDsFromManifest(manifest string, arrAPIResources []string) ([]crdRespon
 // Returns a map of api resources with key as api-resource kind and value as api-resource object.
 // When some API groups fail discovery, ServerPreferredResources still returns the lists of the
 // groups that succeeded; those are kept and returned together with the discovery error.
-func getAPIRes(cli *kubernetes.Client) (map[string]v1.APIResource, error) {
+func getAPIRes(ctxt context.Context, disco *discovery.DiscoveryClient) (map[string]v1.APIResource, error) {
 	var apiRes = make(map[string]v1.APIResource)
-	lists, err := cli.KubeClient.ServerPreferredResources()
+	lists, err := discovery.ServerPreferredResources(disco)
+	if discovery.IsGroupDiscoveryFailedError(err) && ctxt.Err() == nil {
+		retried, retryErr := discovery.ServerPreferredResources(disco)
+		if retryErr == nil || discovery.IsGroupDiscoveryFailedError(retryErr) {
+			lists, err = append(lists, retried...), retryErr
+		}
+	}
 	for _, list := range lists {
 		if list == nil {
 			continue
