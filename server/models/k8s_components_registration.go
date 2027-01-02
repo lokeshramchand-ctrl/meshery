@@ -143,7 +143,8 @@ const maxConcurrentK8sRegistrations = 10
 // that an unreachable API server cannot hold a worker indefinitely.
 const k8sRegistrationTimeout = 30 * time.Second
 
-// RegisterComponents starts registration of components for the contexts
+// RegisterComponents queues registration of components for the contexts and returns
+// without waiting for it. Contexts removed before a worker picks them up are skipped.
 func (cg *ComponentsRegistrationHelper) RegisterComponents(ctxs []*K8sContext, regFunc []K8sRegistrationFunction, reg *meshmodel.RegistryManager, eventsBrodcaster *Broadcast, provider Provider, userID string, skip bool) {
 	/* If flag "SKIP_COMP_GEN" is set but the registration is invoked in form of API request explicitly,
 	then flag should not be respected and to control this behaviour skip is introduced.
